@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { initSocket, closeSocket } from '@/lib/socket';
+import { initSocket, closeSocket, reconnectSocket } from '@/lib/socket';
 import { getToken, setToken, clearToken, login } from '@/lib/auth';
 import { invalidateRoomCache } from '@/lib/roomCache';
 import PlayerList from '@/components/mc/PlayerList';
@@ -138,6 +138,7 @@ export default function MCPage() {
   const [roundNumber, setRoundNumber] = useState(0);
   const [roundHistory, setRoundHistory] = useState<any[]>([]);
   const [executionNames, setExecutionNames] = useState<string[]>([]);
+  const [offline, setOffline] = useState(false);
 
   const [authChecked, setAuthChecked] = useState(false);
   const [token, setTokenState] = useState<string | null>(null);
@@ -166,6 +167,9 @@ export default function MCPage() {
   const resultTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Authoritative round deadline (epoch ms) sent by the server.
   const roundDeadlineRef = useRef<number>(0);
+  // Highest room_state revision applied, used to drop delayed snapshots.
+  const lastRevisionRef = useRef(0);
+  const revisionRoomRef = useRef('');
 
   useEffect(() => {
     latest.current = {
@@ -224,6 +228,8 @@ export default function MCPage() {
     setRoundActive(false);
     setTimeLeft(ROUND_DURATION);
     roundDeadlineRef.current = 0;
+    lastRevisionRef.current = 0;
+    revisionRoomRef.current = '';
     clearResultTimer();
     calculatingRound.current = null;
   };
@@ -233,8 +239,24 @@ export default function MCPage() {
 
     const socket = initSocket(token);
 
+    const acceptRoomRevision = (payload: any) => {
+      const stateRoom = payload?.room_id ? String(payload.room_id) : '';
+      if (stateRoom && stateRoom !== revisionRoomRef.current) {
+        revisionRoomRef.current = stateRoom;
+        lastRevisionRef.current = 0;
+      }
+      const revision = Number(payload?.revision ?? 0);
+      if (revision > 0 && revision < lastRevisionRef.current) return false;
+      if (revision > 0) lastRevisionRef.current = revision;
+      return true;
+    };
+
     const applyRoomState = (state: any) => {
       if (!state) return;
+
+      // Drop a snapshot that arrived late and is older than the one already
+      // applied. A different room starts a new revision stream.
+      if (!acceptRoomRevision(state)) return;
 
       if (state.room_id) setRoomId(state.room_id);
       if (state.started_lives) {
@@ -246,6 +268,7 @@ export default function MCPage() {
       // Recover the running countdown after a reconnect/refresh.
       if (state.round_status === 'LOCKED') {
         setRoundActive(true);
+        setResult(null);
         const remaining = Number(state.time_left);
         if (Number.isFinite(remaining)) setTimeLeft(Math.max(0, remaining));
         const deadline = Number(state.round_deadline);
@@ -270,6 +293,31 @@ export default function MCPage() {
       if (Array.isArray(state.scoreboard)) {
         setPlayerScores(normalizeScores(state.scoreboard));
       }
+
+      // Rebuild the history chart after a reload or a missed event.
+      if (Array.isArray(state.round_history)) {
+        setRoundHistory(
+          state.round_history
+            .filter((entry: any) => entry && entry.round != null)
+            .map((entry: any) => ({
+              round: Number(entry.round),
+              average: Math.round((Number(entry.average) || 0) * 100) / 100,
+              target: Math.round((Number(entry.target) || 0) * 100) / 100,
+            }))
+        );
+      }
+
+      // Rebuild the result panel of the last finished round without replaying
+      // the execution animation (that belongs to the live event only).
+      if (state.last_result && state.round_status === 'ENDED') {
+        setResult(state.last_result);
+        if (Array.isArray(state.last_result.scoreboard)) {
+          setPlayerScores(normalizeScores(state.last_result.scoreboard));
+        }
+        if (state.last_result_round) {
+          setRoundNumber(Number(state.last_result_round));
+        }
+      }
     };
 
     const joinExistingRoom = (targetRoomId: string) => {
@@ -282,6 +330,7 @@ export default function MCPage() {
 
     socket.on('connect', () => {
       console.log('MC connected to server');
+      setOffline(false);
       socket.emit('list_rooms', {});
 
       const currentRoom = latest.current.roomId;
@@ -303,6 +352,19 @@ export default function MCPage() {
       } else {
         setError('Failed to connect to the server.');
       }
+    });
+
+    socket.on('disconnect', () => {
+      if (latest.current.roomCreated || latest.current.roomId) {
+        setOffline(true);
+      }
+    });
+
+    socket.on('reconnect_failed', () => {
+      setOffline(true);
+      setError(
+        'Mất kết nối tới máy chủ sau nhiều lần thử. Bấm "Thử lại" để kết nối lại.'
+      );
     });
 
     socket.on('rooms_list', (data: any) => {
@@ -457,6 +519,7 @@ export default function MCPage() {
     });
 
     socket.on('player_executed', (data: any) => {
+      if (!acceptRoomRevision(data)) return;
       const names: string[] = Array.isArray(data?.names)
         ? data.names.filter(Boolean)
         : Array.isArray(data?.players)
@@ -472,6 +535,7 @@ export default function MCPage() {
     });
 
     socket.on('round_result_ready', (data: any) => {
+      if (!acceptRoomRevision(data)) return;
       setRoundActive(false);
       setStartingRound(false);
       setTimeLeft(0);
@@ -689,6 +753,12 @@ export default function MCPage() {
     router.push('/');
   };
 
+  const handleRetryConnection = () => {
+    setError('');
+    setOffline(false);
+    reconnectSocket();
+  };
+
   const dismissExecution = useCallback(() => {
     setExecutionNames([]);
   }, []);
@@ -812,6 +882,19 @@ export default function MCPage() {
         <div className={styles.card} style={{ margin: '0' }}>
           <h2>🎛️ MC Control</h2>
           <p className={styles.roomInfo}>Room: <strong>{roomId}</strong></p>
+
+          {offline && (
+            <div className={styles.offlineBanner}>
+              <span>⚠️ Mất kết nối tới máy chủ.</span>
+              <button
+                type="button"
+                className={styles.retryButton}
+                onClick={handleRetryConnection}
+              >
+                Thử lại
+              </button>
+            </div>
+          )}
 
           <PlayerJoinQR roomId={roomId} />
 

@@ -70,6 +70,31 @@ export const getSocket = (): Socket => {
   return socket;
 };
 
+/**
+ * Manual retry after the automatic reconnect loop gave up.
+ *
+ * The manager keeps the exhausted backoff/attempt state, so a plain
+ * `socket.connect()` would fail again immediately. Reset that state first so
+ * the user gets a fresh round of connection attempts.
+ */
+export const reconnectSocket = (): Socket => {
+  const active = socket ?? initSocket();
+  const manager = (active as any).io;
+
+  if (manager) {
+    manager.skipReconnect = false;
+    if (manager.backoff && typeof manager.backoff.reset === 'function') {
+      manager.backoff.reset();
+    }
+  }
+
+  if (!active.connected) {
+    active.connect();
+  }
+
+  return active;
+};
+
 export const closeSocket = () => {
   if (socket) {
     socket.disconnect();

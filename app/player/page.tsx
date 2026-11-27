@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { initSocket, getSocket, closeSocket, getDeviceId } from '@/lib/socket';
+import { initSocket, getSocket, closeSocket, getDeviceId, reconnectSocket } from '@/lib/socket';
 import { getPlayerToken, savePlayerToken, clearPlayerToken, getSavedPlayerName } from '@/lib/auth';
 import { invalidateRoomCache } from '@/lib/roomCache';
 import ExecutionOverlay from '@/components/mc/ExecutionOverlay';
@@ -46,6 +46,7 @@ export default function PlayerPage() {
   const [executionVisible, setExecutionVisible] = useState(false);
   const [spectating, setSpectating] = useState(false);
   const [notice, setNotice] = useState('');
+  const [offline, setOffline] = useState(false);
 
   const roomIdRef = useRef('');
   const playerNameRef = useRef('');
@@ -55,6 +56,17 @@ export default function PlayerPage() {
   const spectatingRef = useRef(false);
   // Authoritative round deadline (epoch ms) sent by the server.
   const roundDeadlineRef = useRef(0);
+  // Highest room_state revision applied, used to drop delayed snapshots.
+  const lastRevisionRef = useRef(0);
+  const revisionRoomRef = useRef('');
+  // Whether the current round's result panel is already on screen. A snapshot
+  // carrying the same `last_result` must not re-run the result logic (it would
+  // reset the rank movement animation).
+  const hasResultRef = useRef(false);
+  // Pending submit command: the ACK must carry this id, and a timeout clears
+  // the "sending" state if the response is lost with the connection.
+  const pendingCommandRef = useRef('');
+  const submitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Rank before the current result, used to animate rank movement.
   const prevRanksRef = useRef<Record<string, number>>({});
   const [rankDeltas, setRankDeltas] = useState<Record<string, number>>({});
@@ -77,6 +89,14 @@ export default function PlayerPage() {
     playerNameRef.current = value;
     setPlayerName(value);
     if (value) sessionStorage.setItem('game_player_name', value);
+  };
+
+  const clearPendingSubmit = () => {
+    pendingCommandRef.current = '';
+    if (submitTimerRef.current) {
+      clearTimeout(submitTimerRef.current);
+      submitTimerRef.current = null;
+    }
   };
 
   useEffect(() => {
@@ -105,8 +125,87 @@ export default function PlayerPage() {
   useEffect(() => {
     const socket = initSocket();
 
+    const applyResult = (resultData: any, showExecution = true) => {
+      setRoundActive(false);
+      setSubmitting(false);
+      setTimeLeft(0);
+      roundDeadlineRef.current = 0;
+      setError('');
+      setResult(resultData);
+      hasResultRef.current = Boolean(resultData);
+      clearPendingSubmit();
+
+      if (!resultData) return;
+
+      const scoreboard = Array.isArray(resultData.scoreboard)
+        ? resultData.scoreboard
+        : [];
+
+      // Compare the new ranking with the one before this round so the player
+      // can see how many places they moved (positive = climbed).
+      const newRanks: Record<string, number> = {};
+      for (const entry of scoreboard) {
+        if (entry?.player_id && entry?.rank != null) {
+          newRanks[entry.player_id] = Number(entry.rank);
+        }
+      }
+      const deltas: Record<string, number> = {};
+      for (const [id, rank] of Object.entries(newRanks)) {
+        const previous = prevRanksRef.current[id];
+        if (previous != null) deltas[id] = previous - rank;
+      }
+      prevRanksRef.current = newRanks;
+      setRankDeltas(deltas);
+
+      const me = scoreboard.find(
+        (player: any) => player?.player_id === playerIdRef.current
+      );
+      if (me) {
+        setPoints(Number(me.points ?? 0));
+        const isOut = Boolean(me.eliminated);
+        setEliminated(isOut);
+        eliminatedRef.current = isOut;
+      }
+
+      const guesses = Array.isArray(resultData.guesses)
+        ? resultData.guesses
+        : [];
+      const myGuess = guesses.find(
+        (entry: any) => entry?.player_id === playerIdRef.current
+      );
+      if (myGuess) setLastGuess(Number(myGuess.guess_number));
+
+      const eliminatedNow = Array.isArray(resultData.eliminated)
+        ? resultData.eliminated
+        : [];
+      if (
+        showExecution &&
+        eliminatedNow.some(
+          (player: any) => player?.player_id === playerIdRef.current
+        )
+      ) {
+        setExecutionVisible(true);
+      }
+    };
+
+    const acceptRoomRevision = (payload: any) => {
+      const eventRoom = payload?.room_id ? String(payload.room_id) : '';
+      if (eventRoom && eventRoom !== revisionRoomRef.current) {
+        revisionRoomRef.current = eventRoom;
+        lastRevisionRef.current = 0;
+      }
+
+      const revision = Number(payload?.revision ?? 0);
+      if (revision > 0 && revision < lastRevisionRef.current) return false;
+      if (revision > 0) lastRevisionRef.current = revision;
+      return true;
+    };
+
     const applyRoomState = (state: any) => {
       if (!state) return;
+
+      // A delayed snapshot must never overwrite a newer one.
+      if (!acceptRoomRevision(state)) return;
 
       if (state.room_id) rememberRoom(String(state.room_id));
       if (state.started_lives) {
@@ -117,6 +216,8 @@ export default function PlayerPage() {
       }
       if (state.round_status === 'LOCKED') {
         setRoundActive(true);
+        setResult(null);
+        hasResultRef.current = false;
         const remaining = Number(state.time_left);
         if (Number.isFinite(remaining)) setTimeLeft(Math.max(0, remaining));
         const deadline = Number(state.round_deadline);
@@ -134,6 +235,12 @@ export default function PlayerPage() {
       if (me) {
         setPoints(Number(me.points ?? DEFAULT_STARTING_LIVES));
         setSubmitted(Boolean(me.submitted));
+        // A snapshot proving the guess reached the server also clears a
+        // pending ACK that was lost with the connection.
+        if (me.submitted) {
+          clearPendingSubmit();
+          setSubmitting(false);
+        }
         const isOut = Boolean(me.eliminated);
         setEliminated(isOut);
         eliminatedRef.current = isOut;
@@ -150,9 +257,20 @@ export default function PlayerPage() {
           prevRanksRef.current = ranks;
         }
       }
+
+      // Rebuild the result panel after a reload without replaying the
+      // execution animation (that belongs to the live event only).
+      if (
+        state.last_result &&
+        state.round_status === 'ENDED' &&
+        !hasResultRef.current
+      ) {
+        applyResult(state.last_result, false);
+      }
     };
 
     socket.on('connect', () => {
+      setOffline(false);
       // Re-join after a reconnect: the server binds identity to the socket id,
       // so the new socket has to register again to keep receiving events.
       if (joinedRef.current && roomIdRef.current && playerNameRef.current) {
@@ -178,9 +296,17 @@ export default function PlayerPage() {
     });
 
     socket.on('disconnect', () => {
+      setOffline(true);
       if (joinedRef.current) {
         setError('Mất kết nối. Đang thử kết nối lại...');
       }
+    });
+
+    socket.on('reconnect_failed', () => {
+      setOffline(true);
+      setError(
+        'Không thể kết nối lại sau nhiều lần thử. Bấm "Thử lại" để kết nối lại.'
+      );
     });
 
     socket.on('join_room_response', (data: any) => {
@@ -225,7 +351,12 @@ export default function PlayerPage() {
       setJoined(true);
       setSpectating(false);
       spectatingRef.current = false;
+      setOffline(false);
       setError('');
+      // A fresh join starts a new snapshot stream; do not drop its state
+      // because of a revision remembered from a previous room/session.
+      lastRevisionRef.current = 0;
+      revisionRoomRef.current = String(data.room_id || roomIdRef.current || '');
       // The player count on the public directory changed.
       invalidateRoomCache();
 
@@ -243,6 +374,7 @@ export default function PlayerPage() {
     });
 
     socket.on('player_executed', (data: any) => {
+      if (!acceptRoomRevision(data)) return;
       const executed = Array.isArray(data?.players) ? data.players : [];
       if (
         executed.some(
@@ -257,6 +389,8 @@ export default function PlayerPage() {
 
     socket.on('room_closed', (data: any) => {
       joinedRef.current = false;
+      lastRevisionRef.current = 0;
+      revisionRoomRef.current = '';
       spectatingRef.current = false;
       setJoined(false);
       setSpectating(false);
@@ -278,6 +412,8 @@ export default function PlayerPage() {
       setRoundActive(true);
       setSubmitted(false);
       setSubmitting(false);
+      clearPendingSubmit();
+      hasResultRef.current = false;
       setGuess('');
       setLastGuess(null);
       setTimeLeft(Number.isFinite(remaining) ? remaining : roundDuration);
@@ -302,6 +438,10 @@ export default function PlayerPage() {
     socket.on('player_submitted', (data: any) => {
       if (data?.player_id && data.player_id === playerIdRef.current) {
         setSubmitted(true);
+        // The broadcast proves the server stored the guess even if the
+        // direct ACK was lost.
+        clearPendingSubmit();
+        setSubmitting(false);
         if (data.guess_number !== undefined) {
           setLastGuess(Number(data.guess_number));
         }
@@ -309,6 +449,21 @@ export default function PlayerPage() {
     });
 
     socket.on('submit_guess_response', (data: any) => {
+      // Ignore an ACK for a different command that is still pending (for
+      // example a very late response to a previous retry). If nothing is
+      // pending, a late ACK is still useful: it proves the guess was stored.
+      if (
+        data?.command_id &&
+        pendingCommandRef.current &&
+        data.command_id !== pendingCommandRef.current
+      ) {
+        return;
+      }
+      if (data?.command_id && !pendingCommandRef.current && !data.success) {
+        return;
+      }
+
+      clearPendingSubmit();
       setSubmitting(false);
 
       if (!data?.success) {
@@ -330,63 +485,8 @@ export default function PlayerPage() {
     });
 
     socket.on('round_result_ready', (data: any) => {
-      const resultData = data?.result ?? null;
-
-      setRoundActive(false);
-      setSubmitting(false);
-      setTimeLeft(0);
-      roundDeadlineRef.current = 0;
-      setError('');
-      setResult(resultData);
-
-      if (!resultData) return;
-
-      const scoreboard = Array.isArray(resultData.scoreboard)
-        ? resultData.scoreboard
-        : [];
-
-      // Compare the new ranking with the one before this round so the player
-      // can see how many places they moved (positive = climbed).
-      const newRanks: Record<string, number> = {};
-      for (const entry of scoreboard) {
-        if (entry?.player_id && entry?.rank != null) {
-          newRanks[entry.player_id] = Number(entry.rank);
-        }
-      }
-      const deltas: Record<string, number> = {};
-      for (const [id, rank] of Object.entries(newRanks)) {
-        const previous = prevRanksRef.current[id];
-        if (previous != null) deltas[id] = previous - rank;
-      }
-      prevRanksRef.current = newRanks;
-      setRankDeltas(deltas);
-
-      const me = scoreboard.find(
-        (player: any) => player?.player_id === playerIdRef.current
-      );
-      if (me) {
-        setPoints(Number(me.points ?? 0));
-        const isOut = Boolean(me.eliminated);
-        setEliminated(isOut);
-        eliminatedRef.current = isOut;
-      }
-
-      const guesses = Array.isArray(resultData.guesses) ? resultData.guesses : [];
-      const myGuess = guesses.find(
-        (entry: any) => entry?.player_id === playerIdRef.current
-      );
-      if (myGuess) setLastGuess(Number(myGuess.guess_number));
-
-      const eliminatedNow = Array.isArray(resultData.eliminated)
-        ? resultData.eliminated
-        : [];
-      if (
-        eliminatedNow.some(
-          (player: any) => player?.player_id === playerIdRef.current
-        )
-      ) {
-        setExecutionVisible(true);
-      }
+      if (!acceptRoomRevision(data)) return;
+      applyResult(data?.result ?? null);
     });
 
     socket.on('warning', (data: any) => {
@@ -395,11 +495,13 @@ export default function PlayerPage() {
 
     socket.on('error', (data: any) => {
       setJoining(false);
+      clearPendingSubmit();
       setSubmitting(false);
       setError(data?.error || 'Đã xảy ra lỗi');
     });
 
     return () => {
+      clearPendingSubmit();
       socket.removeAllListeners();
       closeSocket();
     };
@@ -538,13 +640,40 @@ export default function PlayerPage() {
     setSubmitting(true);
     setError('');
 
+    // Every submit carries a command id. The server echoes it in the ACK and
+    // caches the response, so a retry with the same id is answered without
+    // storing the guess twice.
+    const commandId = `guess-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 10)}`;
+    pendingCommandRef.current = commandId;
+
+    if (submitTimerRef.current) clearTimeout(submitTimerRef.current);
+    submitTimerRef.current = setTimeout(() => {
+      // Only give up on this exact command; a newer submit may be pending.
+      if (pendingCommandRef.current !== commandId) return;
+      pendingCommandRef.current = '';
+      submitTimerRef.current = null;
+      setSubmitting(false);
+      setError(
+        'Chưa nhận được xác nhận từ máy chủ. Kiểm tra kết nối rồi gửi lại.'
+      );
+    }, 8000);
+
     getSocket().emit('submit_guess', {
       room_id: activeRoom,
       round_id: currentRound,
       player_id: activePlayerId,
       player_name: playerNameRef.current,
       guess_number: guessNum,
+      command_id: commandId,
     });
+  };
+
+  const handleRetryConnection = () => {
+    setError('');
+    setOffline(false);
+    reconnectSocket();
   };
 
   const handleExitGame = () => {
@@ -648,6 +777,19 @@ export default function PlayerPage() {
         )}
 
         {notice && <div className={styles.notice}>{notice}</div>}
+
+        {offline && (
+          <div className={styles.offlineBanner}>
+            <span>⚠️ Mất kết nối tới máy chủ.</span>
+            <button
+              type="button"
+              className={styles.retryButton}
+              onClick={handleRetryConnection}
+            >
+              Thử lại
+            </button>
+          </div>
+        )}
 
         {gameOver && (
           <div className={iAmSurvivor ? styles.victory : styles.gameOver}>
