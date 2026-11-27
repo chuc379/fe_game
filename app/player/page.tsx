@@ -808,7 +808,7 @@ export default function PlayerPage() {
         <ExecutionOverlay
           names={[playerName || 'Bạn']}
           variant="player"
-          autoHideMs={6000}
+          autoHideMs={9000}
           onDismiss={() => setExecutionVisible(false)}
         />
       )}
