@@ -935,7 +935,7 @@ export default function MCPage() {
       {executionNames.length > 0 && (
         <ExecutionOverlay
           names={executionNames}
-          autoHideMs={4000}
+          autoHideMs={7000}
           onDismiss={dismissExecution}
         />
       )}
